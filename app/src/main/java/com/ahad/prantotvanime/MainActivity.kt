@@ -241,6 +241,20 @@ class MainActivity : Activity() {
     private var miniPlaced = false       // custom size/position chosen this session
     private var miniPendingOpen: Runnable? = null // delayed tap-to-open (double-tap window)
     private var miniSecondTap = false
+
+    // ---------- Fullscreen channel browser (v1.4) ----------
+    // A bottom-sheet channel browser inside landscape fullscreen, opened
+    // from the Channels button in the control overlay's top bar. The
+    // panel is a child of videoStage (above the control overlay); the
+    // video keeps playing behind/above it — opening, browsing and
+    // closing never touch the player.
+    private lateinit var channelsBtn: View
+    private lateinit var channelPanel: FrameLayout
+    private lateinit var panelChipsRow: LinearLayout
+    private lateinit var panelRail: HorizontalScrollView
+    private lateinit var panelRailBox: LinearLayout
+    private var channelPanelOpen = false
+    private var panelFilter = ALL
     private lateinit var upNextBox: LinearLayout
     private lateinit var spinner: ProgressBar
     private lateinit var msgView: TextView
@@ -692,6 +706,11 @@ class MainActivity : Activity() {
             gravity = Gravity.BOTTOM or Gravity.START
             leftMargin = dp(14); bottomMargin = dp(14)
         })
+        // v1.4: the fullscreen channel browser panel — topmost child of
+        // the stage, hidden until the Channels button opens it.
+        buildChannelPanel()
+        videoStage.addView(channelPanel, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         playerBox.addView(videoStage, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         playerRoot.addView(playerBox)
@@ -1052,6 +1071,13 @@ class MainActivity : Activity() {
     private fun layoutPlayerForOrientation() {
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val full = isFullscreen || landscape
+        // v1.4: the Channels entry point exists only in the fullscreen
+        // layout (the portrait page already has its up-next list), and
+        // leaving fullscreen closes the channel browser panel.
+        if (::channelsBtn.isInitialized) {
+            channelsBtn.visibility = if (full) View.VISIBLE else View.GONE
+        }
+        if (!full) hideChannelPanel()
         if (full) {
             playerHeader.visibility = View.GONE
             if (::playerInfo.isInitialized) playerInfo.visibility = View.GONE
@@ -1130,7 +1156,7 @@ class MainActivity : Activity() {
     // speed control — these are live streams; pause + Go LIVE covers it.
 
     private val hideControlsRunnable = Runnable {
-        if (!userPaused && !controlsLocked && !inPip) {
+        if (!userPaused && !controlsLocked && !inPip && !channelPanelOpen) {
             if (::controlOverlay.isInitialized) controlOverlay.visibility = View.GONE
             controlsVisible = false
         }
@@ -1330,6 +1356,29 @@ class MainActivity : Activity() {
         topBar.addView(liveBadge, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { rightMargin = dp(6) })
+        // v1.4: Channels button — opens the fullscreen channel browser
+        // (buildChannelPanel). It sits beside the overflow in the top
+        // bar; layoutPlayerForOrientation only shows it in the
+        // fullscreen layout, because the portrait player page already
+        // has its up-next list.
+        val channelsPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = roundedBg(0x33FFFFFF, 16)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isClickable = true
+            setOnClickListener { showChannelPanel() }
+        }
+        channelsPill.addView(label("▦", 15f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER))
+        val channelsLbl = label("Channels", 13f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER)
+        channelsLbl.setPadding(dp(6), 0, 0, 0)
+        channelsPill.addView(channelsLbl)
+        channelsBtn = channelsPill
+        topBar.addView(channelsPill, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(4) })
         val overflow = label("⋮", 24f, Color.WHITE, gravity = Gravity.CENTER).apply {
             isClickable = true
             setOnClickListener { showOverflowMenu(it) }
@@ -1414,6 +1463,221 @@ class MainActivity : Activity() {
         controlOverlay.addView(bottom, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { gravity = Gravity.BOTTOM })
+    }
+
+    // ---------- Fullscreen channel browser (v1.4) ----------
+    //
+    // In landscape fullscreen there was no way to browse channels without
+    // leaving fullscreen — the up-next list lives on the portrait page.
+    // The Channels button in the overlay's top bar opens this panel: a
+    // bottom sheet over the still-playing video (the sheet takes the
+    // lower portion, the video stays visible above it) with the same
+    // category chips as Home and a horizontal rail of channel cards
+    // (logo + letter fallback via the same LogoLoader as the home rows,
+    // name, language chip). Tapping a card switches playback to that
+    // channel immediately, staying in fullscreen, and closes the panel;
+    // Back, a tap on the dimmed area above the sheet, or the sheet's ✕
+    // closes it without switching. Opening and browsing never touch the
+    // player. Fail-safe like everything since v1.2.1: every entry point
+    // is try/catch-wrapped — a panel failure can never crash playback.
+
+    private fun buildChannelPanel() {
+        channelPanel = FrameLayout(this).apply {
+            visibility = View.GONE
+            // light dim only — the playing video stays clearly visible
+            // above the sheet; a tap here (outside the sheet) closes.
+            setBackgroundColor(0x30000000)
+            isClickable = true
+            setOnClickListener { hideChannelPanel() }
+        }
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xF21F1F1F.toInt())
+                cornerRadii = floatArrayOf(
+                    dp(16).toFloat(), dp(16).toFloat(),
+                    dp(16).toFloat(), dp(16).toFloat(),
+                    0f, 0f, 0f, 0f)
+            }
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+            // consume taps on the sheet itself so they don't fall
+            // through to the backdrop's close handler
+            isClickable = true
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(label("Channels", 16f, Color.WHITE, bold = true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val closeX = label("✕", 18f, Color.WHITE, gravity = Gravity.CENTER).apply {
+            isClickable = true
+            setOnClickListener { hideChannelPanel() }
+        }
+        header.addView(closeX, LinearLayout.LayoutParams(dp(40), dp(36)))
+        sheet.addView(header)
+
+        val chipsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        panelChipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipsScroll.addView(panelChipsRow)
+        sheet.addView(chipsScroll)
+
+        panelRail = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        panelRailBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        panelRail.addView(panelRailBox)
+        sheet.addView(panelRail)
+        channelPanel.addView(sheet, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.BOTTOM })
+    }
+
+    private fun showChannelPanel() {
+        try {
+            val landscape = resources.configuration.orientation ==
+                Configuration.ORIENTATION_LANDSCAPE
+            if (!playerVisible || miniMode || inPip || controlsLocked) return
+            if (!isFullscreen && !landscape) return // fullscreen only
+            // Open on the playing channel's category so its card — with
+            // the Playing highlight — is the first thing he sees.
+            panelFilter = channels.getOrNull(currentIndex)?.group ?: ALL
+            refreshChannelPanel()
+            channelPanel.visibility = View.VISIBLE
+            channelPanelOpen = true
+            // keep the control overlay up while he browses (the hide
+            // runnable also stands down while the panel is open)
+            showControls()
+            handler.removeCallbacks(hideControlsRunnable)
+        } catch (t: Throwable) { }
+    }
+
+    private fun hideChannelPanel() {
+        try {
+            if (::channelPanel.isInitialized) channelPanel.visibility = View.GONE
+            if (channelPanelOpen) {
+                channelPanelOpen = false
+                pokeControls()
+            }
+        } catch (t: Throwable) { }
+    }
+
+    private fun refreshChannelPanel() {
+        try {
+            // category chips — same set and order as Home
+            panelChipsRow.removeAllViews()
+            val cats = mutableListOf(ALL)
+            for (c in CATEGORY_ORDER) if (channels.any { it.group == c }) cats.add(c)
+            if (panelFilter != ALL && panelFilter !in cats) panelFilter = ALL
+            for (c in cats) {
+                val selected = panelFilter == c
+                val chip = label(c, 13.5f, Color.WHITE, bold = true,
+                    gravity = Gravity.CENTER).apply {
+                    background = if (selected) roundedBg(ORANGE, 16)
+                        else roundedBg(0x33FFFFFF, 16, 0x66FFFFFF)
+                    setPadding(dp(13), dp(7), dp(13), dp(7))
+                    isClickable = true
+                    setOnClickListener { panelFilter = c; refreshChannelPanel() }
+                }
+                panelChipsRow.addView(chip, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) })
+            }
+            // channel cards rail. The channels list is already in
+            // category order (then A-Z), so "All" reads like Home.
+            panelRailBox.removeAllViews()
+            val shown = if (panelFilter == ALL) channels
+                else channels.filter { it.group == panelFilter }
+            var playingCard: View? = null
+            for (ch in shown) {
+                val card = channelCard(ch)
+                if (channels.indexOf(ch) == currentIndex) playingCard = card
+                panelRailBox.addView(card, LinearLayout.LayoutParams(
+                    dp(108), ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(10) })
+            }
+            if (shown.isEmpty()) {
+                panelRailBox.addView(label("No channels here yet.", 14f,
+                    Color.parseColor("#BBBBBB")))
+            }
+            // bring the playing channel's card into view
+            val pc = playingCard
+            if (pc != null) {
+                panelRail.post {
+                    try {
+                        panelRail.scrollTo((pc.left - dp(14)).coerceAtLeast(0), 0)
+                    } catch (t: Throwable) { }
+                }
+            } else {
+                panelRail.post {
+                    try { panelRail.scrollTo(0, 0) } catch (t: Throwable) { }
+                }
+            }
+        } catch (t: Throwable) { }
+    }
+
+    private fun channelCard(ch: Channel): View {
+        val playing = channels.indexOf(ch) == currentIndex
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = if (playing) roundedBg(0xFF2E2E2E.toInt(), 12, ORANGE)
+                else roundedBg(0xFF2E2E2E.toInt(), 12, 0x55FFFFFF)
+            setPadding(dp(8), dp(10), dp(8), dp(8))
+            isClickable = true
+            setOnClickListener {
+                val idx = channels.indexOf(ch)
+                hideChannelPanel()
+                // tapping the playing channel's card just closes the
+                // panel — the stream is never restarted
+                if (idx >= 0 && idx != currentIndex) playChannel(idx, 0)
+                pokeControls()
+            }
+        }
+        // logo tile with the orange letter fallback — same content and
+        // the same loader as the home list rows
+        val tile = FrameLayout(this)
+        val letter = label(
+            ch.name.trim().firstOrNull()?.uppercase() ?: "?", 22f, Color.WHITE,
+            bold = true, gravity = Gravity.CENTER
+        ).apply { background = roundedBg(ORANGE, 9) }
+        tile.addView(letter, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        tile.addView(img, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        card.addView(tile, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
+        logoLoader.load(ch.logo, img, letter)
+
+        val name = label(ch.name, 13f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        card.addView(name, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(7) })
+
+        if (ch.lang.isNotBlank()) {
+            card.addView(langTag(ch.lang), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(5) })
+        }
+        val state = label(if (playing) "▶ Playing" else " ", 11f, ORANGE,
+            bold = true, gravity = Gravity.CENTER)
+        card.addView(state, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(5) })
+        return card
     }
 
     // ---------- live-edge handling ----------
@@ -1783,6 +2047,7 @@ class MainActivity : Activity() {
         try {
         if (inPipMode) {
             hideControlsNow()
+            hideChannelPanel()
             playerHeader.visibility = View.GONE
             if (::playerInfo.isInitialized) playerInfo.visibility = View.GONE
             if (::upNextTitleView.isInitialized) upNextTitleView.visibility = View.GONE
@@ -2030,7 +2295,7 @@ class MainActivity : Activity() {
         })
         settingsBox.addView(sectionTitle("About"))
         settingsBox.addView(label(
-            "Pranto TV Anime v1.3.1\n" +
+            "Pranto TV Anime v1.4\n" +
                 "${channels.size} cartoon & anime channels • " +
                 "${channels.sumOf { it.urls.size }} streams\n" +
                 "Languages: English, Hindi, Bangla, Urdu + English-subtitled anime.\n" +
@@ -2101,6 +2366,8 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
+        // v1.4: Back closes the channel browser first, without switching
+        if (channelPanelOpen) { hideChannelPanel(); return }
         if (playerVisible && (isFullscreen ||
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)) {
             exitFullscreen()
@@ -2182,6 +2449,8 @@ class MainActivity : Activity() {
     // ---------- playback core (ported from Pranto TV) ----------
 
     private fun playChannel(index: Int, urlIdx: Int) {
+        // any channel switch closes the fullscreen channel browser (v1.4)
+        hideChannelPanel()
         val ch = channels.getOrNull(index) ?: return
         if (ch.urls.isEmpty()) { advanceAfterFailure(); return }
         currentIndex = index
