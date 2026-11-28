@@ -2,6 +2,7 @@ package com.ahad.prantotvanime
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -137,6 +138,12 @@ class MainActivity : Activity() {
     private lateinit var serverRow: LinearLayout
     private lateinit var playPauseBtn: Button
     private lateinit var statsView: TextView
+    private lateinit var playerInfo: LinearLayout
+    private lateinit var upNextTitleView: TextView
+    private lateinit var upNextScroll: ScrollView
+    private lateinit var fullscreenBtn: Button
+    private lateinit var fullscreenOverlayBtn: TextView
+    private var isFullscreen = false
     private lateinit var upNextBox: LinearLayout
     private lateinit var spinner: ProgressBar
     private lateinit var msgView: TextView
@@ -541,6 +548,15 @@ class MainActivity : Activity() {
         }
         playerBox.addView(playerView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        fullscreenOverlayBtn = label("⛶", 20f, Color.WHITE, gravity = Gravity.CENTER).apply {
+            setBackgroundColor(0x88000000.toInt())
+            isClickable = true
+            setOnClickListener { toggleFullscreen() }
+        }
+        playerBox.addView(fullscreenOverlayBtn, FrameLayout.LayoutParams(dp(52), dp(44)).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = dp(10); bottomMargin = dp(10)
+        })
         playerRoot.addView(playerBox)
 
         val info = LinearLayout(this).apply {
@@ -580,16 +596,27 @@ class MainActivity : Activity() {
             setOnClickListener { zap(1) }
         }
         controls.addView(nextBtn, LinearLayout.LayoutParams(dp(64), dp(52)))
+        fullscreenBtn = Button(this).apply {
+            text = "⛶ Full"
+            textSize = 15f
+            setOnClickListener { toggleFullscreen() }
+        }
+        controls.addView(fullscreenBtn, LinearLayout.LayoutParams(dp(84), dp(52)).apply {
+            leftMargin = dp(10)
+        })
         info.addView(controls)
         statsView = label("", 12.5f, MUTED, gravity = Gravity.CENTER)
         statsView.setPadding(0, dp(8), 0, 0)
         info.addView(statsView)
+        playerInfo = info
         playerRoot.addView(info)
 
         val upNextTitle = label("Up next — same category", 15f, INK, bold = true)
         upNextTitle.setPadding(dp(16), dp(14), dp(16), dp(6))
+        upNextTitleView = upNextTitle
         playerRoot.addView(upNextTitle)
         val upScroll = ScrollView(this)
+        upNextScroll = upScroll
         upNextBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), 0, dp(14), dp(16))
@@ -603,20 +630,62 @@ class MainActivity : Activity() {
 
     private fun layoutPlayerForOrientation() {
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (landscape) {
+        val full = isFullscreen || landscape
+        if (full) {
             playerHeader.visibility = View.GONE
+            if (::playerInfo.isInitialized) playerInfo.visibility = View.GONE
+            if (::upNextTitleView.isInitialized) upNextTitleView.visibility = View.GONE
+            if (::upNextScroll.isInitialized) upNextScroll.visibility = View.GONE
             val lp = playerBox.layoutParams as LinearLayout.LayoutParams
-            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+            lp.height = 0
             lp.weight = 1f
             playerBox.layoutParams = lp
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+            if (::fullscreenOverlayBtn.isInitialized) fullscreenOverlayBtn.text = "✕"
         } else {
             playerHeader.visibility = View.VISIBLE
+            if (::playerInfo.isInitialized) playerInfo.visibility = View.VISIBLE
+            if (::upNextTitleView.isInitialized) upNextTitleView.visibility = View.VISIBLE
+            if (::upNextScroll.isInitialized) upNextScroll.visibility = View.VISIBLE
             val w = resources.displayMetrics.widthPixels
             val lp = playerBox.layoutParams as LinearLayout.LayoutParams
             lp.height = w * 9 / 16
             lp.weight = 0f
             playerBox.layoutParams = lp
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            if (::fullscreenOverlayBtn.isInitialized) fullscreenOverlayBtn.text = "⛶"
         }
+    }
+
+    private fun toggleFullscreen() {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (isFullscreen || landscape) exitFullscreen() else enterFullscreen()
+    }
+
+    private fun enterFullscreen() {
+        isFullscreen = true
+        // Force rotation even when the phone's auto-rotate is off — this was
+        // the reported bug: rotating the phone alone did nothing for him.
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        layoutPlayerForOrientation()
+    }
+
+    private fun exitFullscreen() {
+        isFullscreen = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        layoutPlayerForOrientation()
+        // Unlock back to sensor after the portrait turn has happened, so
+        // natural rotation works again on the next turn.
+        handler.postDelayed({
+            if (!isFullscreen) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }, 700)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -906,6 +975,12 @@ class MainActivity : Activity() {
     }
 
     private fun closePlayer() {
+        if (isFullscreen) {
+            isFullscreen = false
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        }
         playerVisible = false
         playerRoot.visibility = View.GONE
         homeRoot.visibility = View.VISIBLE
@@ -914,7 +989,10 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        if (playerVisible) closePlayer() else super.onBackPressed()
+        if (playerVisible && (isFullscreen ||
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)) {
+            exitFullscreen()
+        } else if (playerVisible) closePlayer() else super.onBackPressed()
     }
 
     private fun updateNowPlayingBar() {
