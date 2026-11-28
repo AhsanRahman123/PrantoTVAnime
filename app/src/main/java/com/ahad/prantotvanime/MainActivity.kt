@@ -789,7 +789,16 @@ class MainActivity : Activity() {
         if (controlsVisible) hideControlsNow() else showControls()
     }
 
-    private val videoGestureDetector = GestureDetector(this,
+    // Created lazily on first touch — NOT eagerly. An eager property
+    // initializer runs in <init>, before the framework attaches the
+    // activity's base context, and GestureDetector's constructor resolves
+    // ViewConfiguration from that context: on Android 12 that reaches
+    // Activity.getSystemService, which throws IllegalStateException
+    // ("System services not available to Activities before onCreate()").
+    // That was the v1.2 launch crash (v1.2.1 fix). By first touch the
+    // activity is fully created, so lazy creation is always safe.
+    private val videoGestureDetector by lazy {
+        GestureDetector(this,
         object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean {
                 gestureStartVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -840,6 +849,7 @@ class MainActivity : Activity() {
                 return true
             }
         })
+    }
 
     private fun showGestureIndicator(text: String) {
         gestureIndicator.text = text
@@ -1115,13 +1125,18 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTrackButtons() {
-        if (!::qualityBtn.isInitialized) return
-        qualityBtn.visibility =
-            if (trackOptions(C.TRACK_TYPE_VIDEO).isNotEmpty()) View.VISIBLE else View.GONE
-        audioBtn.visibility =
-            if (trackOptions(C.TRACK_TYPE_AUDIO).size > 1) View.VISIBLE else View.GONE
-        ccBtn.visibility =
-            if (trackOptions(C.TRACK_TYPE_TEXT).isNotEmpty()) View.VISIBLE else View.GONE
+        // Fail-safe (v1.2.1): called from the player's onTracksChanged,
+        // which can fire at any time — a failure here just leaves the
+        // previous button visibility in place.
+        try {
+            if (!::qualityBtn.isInitialized) return
+            qualityBtn.visibility =
+                if (trackOptions(C.TRACK_TYPE_VIDEO).isNotEmpty()) View.VISIBLE else View.GONE
+            audioBtn.visibility =
+                if (trackOptions(C.TRACK_TYPE_AUDIO).size > 1) View.VISIBLE else View.GONE
+            ccBtn.visibility =
+                if (trackOptions(C.TRACK_TYPE_TEXT).isNotEmpty()) View.VISIBLE else View.GONE
+        } catch (t: Throwable) { }
     }
 
     private fun showQualityMenu() {
@@ -1323,20 +1338,26 @@ class MainActivity : Activity() {
     }
 
     private fun buildPipParams(): PictureInPictureParams? {
-        if (Build.VERSION.SDK_INT < 26) return null
-        val playing = player?.playWhenReady == true && !userPaused
-        val iconRes = if (playing) android.R.drawable.ic_media_pause
-            else android.R.drawable.ic_media_play
-        val title = if (playing) "Pause" else "Play"
-        val pending = PendingIntent.getBroadcast(
-            this, 101,
-            Intent(ACTION_PIP_CONTROL).setPackage(packageName),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val action = RemoteAction(Icon.createWithResource(this, iconRes), title, title, pending)
-        return PictureInPictureParams.Builder()
-            .setAspectRatio(pipAspectRatio())
-            .setActions(listOf(action))
-            .build()
+        // Fail-safe (v1.2.1): any failure here must read as "PiP
+        // unavailable" (callers fall back to background audio), never as
+        // a crash. pipAspectRatio() already guards a zero/unknown video
+        // size with the 16:9 fallback, so the Rational is always valid.
+        return try {
+            if (Build.VERSION.SDK_INT < 26) return null
+            val playing = player?.playWhenReady == true && !userPaused
+            val iconRes = if (playing) android.R.drawable.ic_media_pause
+                else android.R.drawable.ic_media_play
+            val title = if (playing) "Pause" else "Play"
+            val pending = PendingIntent.getBroadcast(
+                this, 101,
+                Intent(ACTION_PIP_CONTROL).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val action = RemoteAction(Icon.createWithResource(this, iconRes), title, title, pending)
+            PictureInPictureParams.Builder()
+                .setAspectRatio(pipAspectRatio())
+                .setActions(listOf(action))
+                .build()
+        } catch (t: Throwable) { null }
     }
 
     private fun refreshPipParams() {
@@ -1353,6 +1374,10 @@ class MainActivity : Activity() {
     }
 
     private fun applyPipChrome(inPipMode: Boolean) {
+        // Fail-safe (v1.2.1): PiP callbacks arrive from the system,
+        // sometimes at odd moments on OEM ROMs — chrome juggling must
+        // never be able to crash the app.
+        try {
         if (inPipMode) {
             hideControlsNow()
             playerHeader.visibility = View.GONE
@@ -1370,6 +1395,7 @@ class MainActivity : Activity() {
         } else if (playerVisible) {
             layoutPlayerForOrientation()
         }
+        } catch (t: Throwable) { }
     }
 
     // ---------- shared channel row ----------
@@ -1601,7 +1627,7 @@ class MainActivity : Activity() {
         })
         settingsBox.addView(sectionTitle("About"))
         settingsBox.addView(label(
-            "Pranto TV Anime v1.2\n" +
+            "Pranto TV Anime v1.2.1\n" +
                 "${channels.size} cartoon & anime channels • " +
                 "${channels.sumOf { it.urls.size }} streams\n" +
                 "Languages: English, Hindi, Bangla, Urdu + English-subtitled anime.\n" +
@@ -1998,10 +2024,12 @@ class MainActivity : Activity() {
         // for the app in system settings), backgroundPlay keeps the audio
         // going instead — playback never just stops. Back-button exits do
         // not come through here, so they keep their old behaviour.
-        if (currentIndex >= 0 && !userPaused && player?.playWhenReady == true) {
-            backgroundPlay = true
-            if (playerVisible) enterPip()
-        }
+        try {
+            if (currentIndex >= 0 && !userPaused && player?.playWhenReady == true) {
+                backgroundPlay = true
+                if (playerVisible) enterPip()
+            }
+        } catch (t: Throwable) { }
     }
 
     override fun onPictureInPictureModeChanged(

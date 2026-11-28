@@ -22,8 +22,8 @@ android {
         applicationId = "com.ahad.prantotvanime"
         minSdk = 21
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
     }
 
     signingConfigs {
