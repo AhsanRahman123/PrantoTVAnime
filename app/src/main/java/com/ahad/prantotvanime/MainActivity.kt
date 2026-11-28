@@ -32,6 +32,7 @@ import android.text.TextWatcher
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.ScaleGestureDetector
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -209,6 +210,37 @@ class MainActivity : Activity() {
     private var miniStartTy = 0f
     private var miniMoved = false
     private var miniDownAt = 0L
+    // v1.3.1: pinch-to-resize + free placement (no snap-to-corner). The
+    // scale detector is by lazy for the same reason as videoGestureDetector
+    // (the v1.2.1 launch crash): no framework-context machinery may run
+    // during class initialisation. It is only ever fed touches in mini
+    // mode — in full-player mode the surface routes to the volume /
+    // brightness detector instead, so the two never fight.
+    private val miniScaleDetector by lazy {
+        ScaleGestureDetector(this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    miniPinching = true
+                    return true
+                }
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    resizeMiniByFactor(detector.scaleFactor.toDouble())
+                    return true
+                }
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    saveMiniPlacement()
+                }
+            })
+    }
+    private var miniPinching = false     // a two-finger pinch is in progress
+    private var miniGestureSpent = false // a pinch happened: rest of this touch stream is inert
+    private var miniMultiTouch = false   // a second finger joined this touch stream
+    private var miniWinWidth = 0         // session-persisted window width px (0 = default size)
+    private var miniTx = 0f              // session-persisted translation
+    private var miniTy = 0f
+    private var miniPlaced = false       // custom size/position chosen this session
+    private var miniPendingOpen: Runnable? = null // delayed tap-to-open (double-tap window)
+    private var miniSecondTap = false
     private lateinit var upNextBox: LinearLayout
     private lateinit var spinner: ProgressBar
     private lateinit var msgView: TextView
@@ -710,9 +742,10 @@ class MainActivity : Activity() {
     // style — same player, same stream, nothing reloaded. The window has
     // the channel name, play/pause and a ✕ that stops playback entirely;
     // tapping the window returns to the full player page; it can be
-    // dragged anywhere and snaps to a bottom corner on release, always
-    // clear of the bottom navigation. System PiP (Home) still takes over
-    // from either state.
+    // dragged anywhere. Since v1.3.1 it behaves like system PiP: a
+    // two-finger pinch resizes it, a drag leaves it exactly where it is
+    // dropped (no snap), and its size + spot are remembered for the
+    // session. System PiP (Home) still takes over from either state.
 
     private fun buildMiniPlayer() {
         miniWindow = LinearLayout(this).apply {
@@ -772,18 +805,28 @@ class MainActivity : Activity() {
             hideControlsNow()
             if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
             moveStageTo(miniStageHolder)
-            // A little over half the screen wide; 16:9 video + the bar.
+            // Default size: a little over half the screen wide; 16:9
+            // video + the bar. If he resized / moved the window earlier
+            // in this session, restore that size and spot (v1.3.1).
             val screenW = if (root.width > 0) root.width
                 else resources.displayMetrics.widthPixels
-            val winW = (screenW * 0.55f).toInt().coerceIn(dp(190), dp(340))
-            miniWindow.layoutParams = FrameLayout.LayoutParams(
-                winW, winW * 9 / 16 + dp(40)).apply {
+            val winW = if (miniWinWidth > 0)
+                miniWinWidth.coerceIn(miniMinWidth(screenW), miniMaxWidth(screenW))
+            else (screenW * 0.55f).toInt().coerceIn(dp(190), dp(340))
+            val winH = winW * 9 / 16 + dp(40)
+            miniWindow.layoutParams = FrameLayout.LayoutParams(winW, winH).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
                 rightMargin = dp(12)
                 bottomMargin = dp(72)
             }
-            miniWindow.translationX = 0f
-            miniWindow.translationY = 0f
+            if (miniPlaced) {
+                val b = miniTranslationBounds(winW, winH)
+                miniWindow.translationX = miniTx.coerceIn(b[0], b[1])
+                miniWindow.translationY = miniTy.coerceIn(b[2], b[3])
+            } else {
+                miniWindow.translationX = 0f
+                miniWindow.translationY = 0f
+            }
             miniWindow.visibility = View.VISIBLE
         } catch (t: Throwable) { }
         // The mini window replaces the audio now-playing bar.
@@ -792,6 +835,7 @@ class MainActivity : Activity() {
 
     private fun exitMiniPlayer() {
         try {
+            cancelPendingMiniOpen()
             miniMode = false
             if (::miniWindow.isInitialized) miniWindow.visibility = View.GONE
             moveStageTo(playerBox)
@@ -799,6 +843,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopPlaybackCompletely() {
+        cancelPendingMiniOpen()
         try {
             player?.stop()
             player?.clearMediaItems()
@@ -818,48 +863,165 @@ class MainActivity : Activity() {
     private fun handleMiniTouch(ev: MotionEvent) {
         // One handler for the whole window: the PlayerView forwards its
         // touches here in mini mode, and the window's own listener covers
-        // the frame/bar. A tap reopens the player; a drag moves the
-        // window; on release it snaps to the nearest bottom corner.
+        // the frame/bar. Gestures (v1.3.1, system-PiP style):
+        //   one-finger drag   -> move; the window STAYS where dropped
+        //   two-finger pinch  -> resize live, 16:9 kept
+        //   tap               -> reopen the full player
+        //   double-tap        -> toggle default <-> large size
+        // The scale detector sees every event first; once a second
+        // finger joins, the single-finger logic stands down for the rest
+        // of that touch stream, so a pinch can never fire a tap or leave
+        // the remaining finger dragging the window by itself.
         try {
+            miniScaleDetector.onTouchEvent(ev)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     miniWindow.animate().cancel()
+                    // A fresh touch inside the double-tap window cancels
+                    // the pending open; if it ends as a clean tap it is
+                    // the second half of a double-tap.
+                    miniSecondTap = miniPendingOpen != null
+                    cancelPendingMiniOpen()
                     miniDownX = ev.rawX
                     miniDownY = ev.rawY
                     miniStartTx = miniWindow.translationX
                     miniStartTy = miniWindow.translationY
                     miniMoved = false
+                    miniMultiTouch = false
+                    miniGestureSpent = false
                     miniDownAt = System.currentTimeMillis()
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    miniMultiTouch = true
+                    miniMoved = true // a pinch is never a tap or a drag
+                }
                 MotionEvent.ACTION_MOVE -> {
+                    if (miniPinching || miniGestureSpent || miniMultiTouch) return
                     val dx = ev.rawX - miniDownX
                     val dy = ev.rawY - miniDownY
                     if (!miniMoved &&
                         Math.hypot(dx.toDouble(), dy.toDouble()) > dp(10)) miniMoved = true
                     if (miniMoved) {
-                        val b = miniTranslationBounds()
+                        val b = miniTranslationBounds(miniWindow.width, miniWindow.height)
                         miniWindow.translationX = (miniStartTx + dx).coerceIn(b[0], b[1])
                         miniWindow.translationY = (miniStartTy + dy).coerceIn(b[2], b[3])
                     }
                 }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    // One finger of a pinch lifted: the stream is spent —
+                    // the remaining finger must not start dragging.
+                    if (miniPinching || miniMultiTouch) miniGestureSpent = true
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (miniMoved) snapMiniToCorner()
-                    else if (System.currentTimeMillis() - miniDownAt < 500 &&
-                        currentIndex >= 0) {
-                        openPlayer(currentIndex, keepPlaying = true)
+                    val wasTap = !miniMoved && !miniMultiTouch && !miniGestureSpent &&
+                        System.currentTimeMillis() - miniDownAt < 500
+                    if (miniMoved && !miniMultiTouch) saveMiniPlacement()
+                    miniPinching = false
+                    miniGestureSpent = false
+                    miniMultiTouch = false
+                    if (wasTap) {
+                        if (miniSecondTap) toggleMiniSize()
+                        else scheduleMiniOpen()
                     }
+                    miniSecondTap = false
                 }
             }
         } catch (t: Throwable) { }
     }
 
+    // Tap-to-open is posted with a short delay so a double-tap can
+    // cancel it and toggle the size instead (220 ms — inside the usual
+    // double-tap window, short enough to feel instant).
+    private fun scheduleMiniOpen() {
+        if (currentIndex < 0) return
+        cancelPendingMiniOpen()
+        val r = Runnable {
+            miniPendingOpen = null
+            if (miniMode && currentIndex >= 0) {
+                openPlayer(currentIndex, keepPlaying = true)
+            }
+        }
+        miniPendingOpen = r
+        handler.postDelayed(r, 220)
+    }
+
+    private fun cancelPendingMiniOpen() {
+        miniPendingOpen?.let { handler.removeCallbacks(it) }
+        miniPendingOpen = null
+    }
+
+    private fun miniMinWidth(screenW: Int) = (screenW * 0.40f).toInt()
+    private fun miniMaxWidth(screenW: Int) = (screenW * 0.92f).toInt()
+
+    private fun resizeMiniByFactor(factor: Double) {
+        val lpW = miniWindow.layoutParams?.width ?: 0
+        val cur = if (lpW > 0) lpW else miniWindow.width
+        if (cur <= 0) return
+        setMiniWidth((cur * factor).toInt())
+    }
+
+    // Resize keeping 16:9 (height follows width) and the window's centre
+    // where it is; the result is clamped fully inside the root. The
+    // TextureView video scales with its container — no player contact.
+    private fun setMiniWidth(newWidth: Int) {
+        try {
+            val rw = root.width
+            val rh = root.height
+            if (rw == 0 || rh == 0) return
+            val lp = miniWindow.layoutParams as? FrameLayout.LayoutParams ?: return
+            val oldW = if (lp.width > 0) lp.width else miniWindow.width
+            val oldH = if (lp.height > 0) lp.height else miniWindow.height
+            if (oldW == 0 || oldH == 0) return
+            val w = newWidth.coerceIn(miniMinWidth(rw), miniMaxWidth(rw))
+            if (w == oldW) return
+            val h = w * 9 / 16 + dp(40)
+            val centreX = (rw - dp(12) - oldW) + miniWindow.translationX + oldW / 2f
+            val centreY = (rh - dp(72) - oldH) + miniWindow.translationY + oldH / 2f
+            lp.width = w
+            lp.height = h
+            miniWindow.layoutParams = lp
+            val b = miniTranslationBounds(w, h)
+            miniWindow.translationX =
+                (centreX - w / 2f - (rw - dp(12) - w)).coerceIn(b[0], b[1])
+            miniWindow.translationY =
+                (centreY - h / 2f - (rh - dp(72) - h)).coerceIn(b[2], b[3])
+        } catch (t: Throwable) { }
+    }
+
+    private fun toggleMiniSize() {
+        try {
+            val rw = root.width
+            if (rw == 0) return
+            val defaultW = (rw * 0.55f).toInt().coerceIn(dp(190), dp(340))
+            val largeW = miniMaxWidth(rw)
+            val cur = if (miniWindow.width > 0) miniWindow.width
+                else miniWindow.layoutParams?.width ?: 0
+            setMiniWidth(if (cur < (defaultW + largeW) / 2) largeW else defaultW)
+            saveMiniPlacement()
+        } catch (t: Throwable) { }
+    }
+
+    // Session memory: the last size + spot he chose, restored when the
+    // mini player is reopened in the same session (v1.3.1).
+    private fun saveMiniPlacement() {
+        try {
+            val w = miniWindow.layoutParams?.width ?: 0
+            if (w > 0) miniWinWidth = w
+            miniTx = miniWindow.translationX
+            miniTy = miniWindow.translationY
+            miniPlaced = true
+        } catch (t: Throwable) { }
+    }
+
     // Translation range that keeps the whole window inside the root with
-    // a small margin, and never over the bottom navigation bar. The
-    // window's laid-out base position is bottom-right (12dp / 72dp
-    // margins), which is what the translations are relative to.
-    private fun miniTranslationBounds(): FloatArray {
-        val w = miniWindow.width
-        val h = miniWindow.height
+    // a small margin on every side. Free placement (v1.3.1): the window
+    // may float over any content — including the bottom nav area, like a
+    // system PiP overlay — and stays grabbable there because it is the
+    // topmost child of the root; the root itself starts below the status
+    // bar, so the window can never slide under it. Translations are
+    // relative to the window's laid-out base position (bottom-right,
+    // 12dp / 72dp margins).
+    private fun miniTranslationBounds(w: Int, h: Int): FloatArray {
         val rw = root.width
         val rh = root.height
         if (w == 0 || h == 0 || rw == 0 || rh == 0) return floatArrayOf(0f, 0f, 0f, 0f)
@@ -869,26 +1031,21 @@ class MainActivity : Activity() {
             (dp(8) - baseLeft).toFloat(),
             (rw - dp(8) - w - baseLeft).toFloat(),
             (dp(8) - baseTop).toFloat(),
-            (rh - dp(60) - h - baseTop).toFloat())
+            (rh - dp(8) - h - baseTop).toFloat())
     }
 
-    private fun snapMiniToCorner() {
+    // After a rotation the root's bounds changed: keep his size and
+    // spot, just pulled back inside the new bounds.
+    private fun clampMiniIntoBounds() {
         try {
-            val w = miniWindow.width
-            val h = miniWindow.height
             val rw = root.width
-            val rh = root.height
-            if (w == 0 || h == 0 || rw == 0 || rh == 0) return
-            val baseLeft = rw - dp(12) - w
-            val baseTop = rh - dp(72) - h
-            val centreX = baseLeft + miniWindow.translationX + w / 2f
-            val targetLeft = if (centreX < rw / 2f) dp(10) else rw - w - dp(10)
-            val targetTop = rh - h - dp(70)
-            miniWindow.animate()
-                .translationX((targetLeft - baseLeft).toFloat())
-                .translationY((targetTop - baseTop).toFloat())
-                .setDuration(180)
-                .start()
+            if (rw == 0 || root.height == 0 || miniWindow.width == 0) return
+            val w = miniWindow.width.coerceIn(miniMinWidth(rw), miniMaxWidth(rw))
+            if (w != miniWindow.width) setMiniWidth(w)
+            val b = miniTranslationBounds(miniWindow.width, miniWindow.height)
+            miniWindow.translationX = miniWindow.translationX.coerceIn(b[0], b[1])
+            miniWindow.translationY = miniWindow.translationY.coerceIn(b[2], b[3])
+            saveMiniPlacement()
         } catch (t: Throwable) { }
     }
 
@@ -954,13 +1111,10 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         if (playerVisible) layoutPlayerForOrientation()
         if (miniMode) {
-            // Rotation changes the root's bounds — re-dock the mini
-            // window at its default bottom-right spot rather than
-            // leaving it translated somewhere off-screen.
-            try {
-                miniWindow.translationX = 0f
-                miniWindow.translationY = 0f
-            } catch (t: Throwable) { }
+            // Rotation changes the root's bounds — keep his size and
+            // spot, re-clamped into the new bounds once the new layout
+            // has settled (v1.3.1; v1.3 re-docked to the default spot).
+            try { miniWindow.post { clampMiniIntoBounds() } } catch (t: Throwable) { }
         }
     }
 
@@ -1876,7 +2030,7 @@ class MainActivity : Activity() {
         })
         settingsBox.addView(sectionTitle("About"))
         settingsBox.addView(label(
-            "Pranto TV Anime v1.3\n" +
+            "Pranto TV Anime v1.3.1\n" +
                 "${channels.size} cartoon & anime channels • " +
                 "${channels.sumOf { it.urls.size }} streams\n" +
                 "Languages: English, Hindi, Bangla, Urdu + English-subtitled anime.\n" +
