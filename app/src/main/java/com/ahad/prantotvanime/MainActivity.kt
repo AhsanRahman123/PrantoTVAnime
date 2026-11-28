@@ -1,23 +1,37 @@
 package com.ahad.prantotvanime
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.Rational
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -27,21 +41,28 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.io.File
+import java.util.Locale
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -82,6 +103,7 @@ class MainActivity : Activity() {
         val MUTED = Color.parseColor("#757575")
         val LINE = Color.parseColor("#E8E8E8")
         const val ALL = "All"
+        const val ACTION_PIP_CONTROL = "com.ahad.prantotvanime.PIP_CONTROL"
     }
 
     private var channels = mutableListOf<Channel>()
@@ -141,9 +163,32 @@ class MainActivity : Activity() {
     private lateinit var playerInfo: LinearLayout
     private lateinit var upNextTitleView: TextView
     private lateinit var upNextScroll: ScrollView
-    private lateinit var fullscreenBtn: Button
-    private lateinit var fullscreenOverlayBtn: TextView
     private var isFullscreen = false
+
+    // ---------- MX-style control overlay (v1.2) ----------
+    private lateinit var controlOverlay: FrameLayout
+    private lateinit var ovTitle: TextView
+    private lateinit var ovMeta: TextView
+    private lateinit var goLiveBtn: TextView
+    private lateinit var qualityBtn: View
+    private lateinit var audioBtn: View
+    private lateinit var ccBtn: View
+    private lateinit var gestureIndicator: TextView
+    private lateinit var unlockBtn: TextView
+    private var controlsVisible = false
+    private var controlsLocked = false
+    private var aspectMode = 0 // 0 = Fit, 1 = Stretch, 2 = Crop-fill
+
+    // gesture state (volume / brightness swipes on the video)
+    private var gestureMode = 0 // 0 = none, 1 = volume, 2 = brightness
+    private var gestureStartVol = 0
+    private var gestureStartBright = 0.5f
+    private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+    // ---------- Picture-in-Picture (v1.2) ----------
+    private var inPip = false
+    private var wasInPip = false
+    private var backgroundPlay = false
     private lateinit var upNextBox: LinearLayout
     private lateinit var spinner: ProgressBar
     private lateinit var msgView: TextView
@@ -162,6 +207,7 @@ class MainActivity : Activity() {
         channels = loadBestLocalList()
         buildUi()
         buildPlayer()
+        registerPipReceiver()
         registerNetworkWatch()
         startWatchdog()
         fetchRemoteList(manual = false)
@@ -242,6 +288,11 @@ class MainActivity : Activity() {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     playPauseBtn.text = if (isPlaying) "⏸" else "▶"
                     nowPlayingBtn.text = if (isPlaying) "⏸" else "▶"
+                    updateLiveUi()
+                    if (inPip) refreshPipParams()
+                }
+                override fun onTracksChanged(tracks: Tracks) {
+                    refreshTrackButtons()
                 }
             })
         }
@@ -544,18 +595,35 @@ class MainActivity : Activity() {
         playerView = PlayerView(this).apply {
             useController = false
             setBackgroundColor(Color.BLACK)
-            setOnClickListener { togglePause() }
+            // MX-style surface input: tap toggles the control overlay,
+            // vertical swipes adjust volume (right half) / brightness (left).
+            setOnTouchListener { _, ev ->
+                if (!inPip) {
+                    if (ev.action == MotionEvent.ACTION_UP ||
+                        ev.action == MotionEvent.ACTION_CANCEL) endGesture()
+                    videoGestureDetector.onTouchEvent(ev)
+                }
+                true
+            }
         }
         playerBox.addView(playerView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        fullscreenOverlayBtn = label("⛶", 20f, Color.WHITE, gravity = Gravity.CENTER).apply {
-            setBackgroundColor(0x88000000.toInt())
+        buildControlOverlay()
+        playerBox.addView(controlOverlay, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        unlockBtn = label("🔓  Tap to unlock", 14f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER).apply {
+            background = roundedBg(0xAA000000.toInt(), 18)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            visibility = View.GONE
             isClickable = true
-            setOnClickListener { toggleFullscreen() }
+            setOnClickListener { unlockControls() }
         }
-        playerBox.addView(fullscreenOverlayBtn, FrameLayout.LayoutParams(dp(52), dp(44)).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            rightMargin = dp(10); bottomMargin = dp(10)
+        playerBox.addView(unlockBtn, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+            leftMargin = dp(14); bottomMargin = dp(14)
         })
         playerRoot.addView(playerBox)
 
@@ -571,40 +639,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
         }
         info.addView(serverRow)
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
-        }
-        val prevBtn = Button(this).apply {
-            text = "⏮"
-            textSize = 19f
-            setOnClickListener { zap(-1) }
-        }
-        controls.addView(prevBtn, LinearLayout.LayoutParams(dp(64), dp(52)))
-        playPauseBtn = Button(this).apply {
-            text = "⏸"
-            textSize = 21f
-            setOnClickListener { togglePause() }
-        }
-        controls.addView(playPauseBtn, LinearLayout.LayoutParams(dp(76), dp(52)).apply {
-            leftMargin = dp(10); rightMargin = dp(10)
-        })
-        val nextBtn = Button(this).apply {
-            text = "⏭"
-            textSize = 19f
-            setOnClickListener { zap(1) }
-        }
-        controls.addView(nextBtn, LinearLayout.LayoutParams(dp(64), dp(52)))
-        fullscreenBtn = Button(this).apply {
-            text = "⛶ Full"
-            textSize = 15f
-            setOnClickListener { toggleFullscreen() }
-        }
-        controls.addView(fullscreenBtn, LinearLayout.LayoutParams(dp(84), dp(52)).apply {
-            leftMargin = dp(10)
-        })
-        info.addView(controls)
+        // Transport controls live in the video overlay now (v1.2) — the area
+        // below the video keeps only meta, server chips and the stats line.
         statsView = label("", 12.5f, MUTED, gravity = Gravity.CENTER)
         statsView.setPadding(0, dp(8), 0, 0)
         info.addView(statsView)
@@ -647,7 +683,6 @@ class MainActivity : Activity() {
                 or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                 or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                 or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
-            if (::fullscreenOverlayBtn.isInitialized) fullscreenOverlayBtn.text = "✕"
         } else {
             playerHeader.visibility = View.VISIBLE
             if (::playerInfo.isInitialized) playerInfo.visibility = View.VISIBLE
@@ -660,7 +695,6 @@ class MainActivity : Activity() {
             playerBox.layoutParams = lp
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            if (::fullscreenOverlayBtn.isInitialized) fullscreenOverlayBtn.text = "⛶"
         }
     }
 
@@ -691,6 +725,651 @@ class MainActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (playerVisible) layoutPlayerForOrientation()
+    }
+
+    // ---------- MX-style control overlay (v1.2) ----------
+    //
+    // One control surface for both portrait half-screen and landscape
+    // fullscreen: tap the video to show/hide it, auto-hide after ~3.5 s
+    // while playing. Top bar (title, LIVE badge, overflow), centre
+    // transport (prev / play-pause / next), bottom row (Quality, Audio,
+    // Subs, Aspect, Rotate, PiP, Fullscreen), Go-LIVE pill when behind the
+    // live edge, and MX's signature gestures: right-half vertical swipe =
+    // volume, left-half vertical swipe = brightness. No seek bar and no
+    // speed control — these are live streams; pause + Go LIVE covers it.
+
+    private val hideControlsRunnable = Runnable {
+        if (!userPaused && !controlsLocked && !inPip) {
+            if (::controlOverlay.isInitialized) controlOverlay.visibility = View.GONE
+            controlsVisible = false
+        }
+    }
+
+    private val hideIndicatorRunnable = Runnable {
+        if (::gestureIndicator.isInitialized) gestureIndicator.visibility = View.GONE
+    }
+
+    private val unlockHideRunnable = Runnable {
+        if (controlsLocked && ::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
+    }
+
+    private val liveCheckRunnable = object : Runnable {
+        override fun run() {
+            if (playerVisible) {
+                updateLiveUi()
+                handler.postDelayed(this, 2000)
+            }
+        }
+    }
+
+    private fun showControls() {
+        if (controlsLocked || inPip) return
+        controlOverlay.visibility = View.VISIBLE
+        controlsVisible = true
+        updateLiveUi()
+        refreshTrackButtons()
+        pokeControls()
+    }
+
+    private fun hideControlsNow() {
+        handler.removeCallbacks(hideControlsRunnable)
+        if (::controlOverlay.isInitialized) controlOverlay.visibility = View.GONE
+        controlsVisible = false
+    }
+
+    private fun pokeControls() {
+        handler.removeCallbacks(hideControlsRunnable)
+        if (controlsVisible && !userPaused && !controlsLocked) {
+            handler.postDelayed(hideControlsRunnable, 3500)
+        }
+    }
+
+    private fun toggleControlsVisibility() {
+        if (controlsLocked) { showUnlockChip(); return }
+        if (controlsVisible) hideControlsNow() else showControls()
+    }
+
+    private val videoGestureDetector = GestureDetector(this,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                gestureStartVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val attr = window.attributes.screenBrightness
+                gestureStartBright = if (attr >= 0f) attr else {
+                    try {
+                        Settings.System.getInt(
+                            contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f
+                    } catch (e2: Exception) { 0.5f }
+                }
+                return true
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                toggleControlsVisibility()
+                return true
+            }
+
+            override fun onScroll(
+                e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float
+            ): Boolean {
+                if (controlsLocked || inPip || e1 == null) return false
+                val w = playerBox.width
+                val h = playerBox.height
+                if (w == 0 || h == 0) return false
+                val totalDy = e1.y - e2.y
+                val totalDx = e2.x - e1.x
+                if (gestureMode == 0) {
+                    if (Math.abs(totalDy) < dp(24) ||
+                        Math.abs(totalDy) < Math.abs(totalDx) * 1.2f) return false
+                    gestureMode = if (e1.x < w / 2) 2 else 1
+                }
+                val fraction = totalDy / h.toFloat()
+                if (gestureMode == 1) {
+                    val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    val target = (gestureStartVol + fraction * max).toInt().coerceIn(0, max)
+                    try {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                    } catch (e: Exception) { }
+                    showGestureIndicator("🔊  ${if (max > 0) target * 100 / max else 0}%")
+                } else {
+                    val target = (gestureStartBright + fraction).coerceIn(0.01f, 1f)
+                    val lp = window.attributes
+                    lp.screenBrightness = target
+                    window.attributes = lp
+                    showGestureIndicator("☀  ${(target * 100).toInt()}%")
+                }
+                return true
+            }
+        })
+
+    private fun showGestureIndicator(text: String) {
+        gestureIndicator.text = text
+        gestureIndicator.visibility = View.VISIBLE
+        handler.removeCallbacks(hideIndicatorRunnable)
+    }
+
+    private fun endGesture() {
+        if (gestureMode != 0) {
+            gestureMode = 0
+            handler.removeCallbacks(hideIndicatorRunnable)
+            handler.postDelayed(hideIndicatorRunnable, 450)
+        }
+    }
+
+    private fun circleBtn(glyph: String, textSize: Float, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = glyph
+            this.textSize = textSize
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 0)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x66000000)
+                setStroke(dp(1), 0x99FFFFFF.toInt())
+            }
+            isClickable = true
+            setOnClickListener { onClick(); pokeControls() }
+        }
+    }
+
+    private fun overlayIconBtn(glyph: String, text: String, onClick: () -> Unit): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(7), dp(4), dp(7))
+            isClickable = true
+            setOnClickListener { onClick(); pokeControls() }
+        }
+        box.addView(label(glyph, 18f, Color.WHITE, bold = true, gravity = Gravity.CENTER))
+        box.addView(label(text, 10f, Color.WHITE, gravity = Gravity.CENTER))
+        return box
+    }
+
+    private fun buildControlOverlay() {
+        controlOverlay = FrameLayout(this).apply {
+            visibility = View.GONE
+            // Empty-area touches feed the same gesture handling as the video
+            // surface; buttons inside consume their own taps first.
+            setOnTouchListener { _, ev ->
+                if (!inPip) {
+                    if (ev.action == MotionEvent.ACTION_UP ||
+                        ev.action == MotionEvent.ACTION_CANCEL) endGesture()
+                    videoGestureDetector.onTouchEvent(ev)
+                }
+                false
+            }
+        }
+
+        // --- top bar: back, title + meta, LIVE badge, overflow ---
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x66000000)
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+        }
+        val back = label("‹", 30f, Color.WHITE, gravity = Gravity.CENTER).apply {
+            isClickable = true
+            setOnClickListener {
+                if (isFullscreen || resources.configuration.orientation ==
+                    Configuration.ORIENTATION_LANDSCAPE) exitFullscreen() else closePlayer()
+            }
+        }
+        topBar.addView(back, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        ovTitle = label("", 16f, Color.WHITE, bold = true)
+        titles.addView(ovTitle)
+        ovMeta = label("", 12f, Color.parseColor("#DDDDDD"))
+        titles.addView(ovMeta)
+        topBar.addView(titles, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val liveBadge = label("● LIVE", 11f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER).apply {
+            background = roundedBg(Color.parseColor("#D32F2F"), 6)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        topBar.addView(liveBadge, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+        val overflow = label("⋮", 24f, Color.WHITE, gravity = Gravity.CENTER).apply {
+            isClickable = true
+            setOnClickListener { showOverflowMenu(it) }
+        }
+        topBar.addView(overflow, LinearLayout.LayoutParams(dp(44), dp(44)))
+        controlOverlay.addView(topBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.TOP })
+
+        // --- Go LIVE pill (appears when behind the live edge) ---
+        goLiveBtn = label("⏩  Go LIVE", 13f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER).apply {
+            background = roundedBg(ORANGE, 16)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { jumpToLive() }
+        }
+        controlOverlay.addView(goLiveBtn, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            topMargin = dp(64); rightMargin = dp(12)
+        })
+
+        // --- centre transport: prev / play-pause / next ---
+        val centre = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val prev = circleBtn("⏮", 20f) { zap(-1) }
+        centre.addView(prev, LinearLayout.LayoutParams(dp(56), dp(56)))
+        playPauseBtn = circleBtn("⏸", 27f) { togglePause() }
+        centre.addView(playPauseBtn, LinearLayout.LayoutParams(dp(74), dp(74)).apply {
+            leftMargin = dp(22); rightMargin = dp(22)
+        })
+        val next = circleBtn("⏭", 20f) { zap(1) }
+        centre.addView(next, LinearLayout.LayoutParams(dp(56), dp(56)))
+        controlOverlay.addView(centre, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.CENTER })
+
+        // --- gesture indicator (volume / brightness) ---
+        gestureIndicator = label("", 17f, Color.WHITE, bold = true,
+            gravity = Gravity.CENTER).apply {
+            background = roundedBg(0xAA000000.toInt(), 12)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            visibility = View.GONE
+        }
+        controlOverlay.addView(gestureIndicator, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(64)
+        })
+
+        // --- bottom control row ---
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0x66000000)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        val cell = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        qualityBtn = overlayIconBtn("HD", "Quality") { showQualityMenu() }
+        bottom.addView(qualityBtn, cell)
+        audioBtn = overlayIconBtn("♪", "Audio") { showAudioMenu() }
+        bottom.addView(audioBtn, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        ccBtn = overlayIconBtn("CC", "Subs") { showSubtitleMenu() }
+        bottom.addView(ccBtn, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(overlayIconBtn("▭", "Aspect") { cycleAspect() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(overlayIconBtn("⟳", "Rotate") { rotatePlayer() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(overlayIconBtn("⧉", "PiP") {
+            if (!enterPip()) toast("Picture-in-Picture isn't available on this device")
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(overlayIconBtn("⛶", "Full") { toggleFullscreen() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        controlOverlay.addView(bottom, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.BOTTOM })
+    }
+
+    // ---------- live-edge handling ----------
+
+    private fun behindLiveMs(): Long {
+        val p = player ?: return 0
+        return try {
+            if (!p.isCurrentMediaItemLive) return 0
+            val dur = p.duration
+            if (dur == C.TIME_UNSET) return 0
+            (dur - p.currentPosition).coerceAtLeast(0)
+        } catch (e: Exception) { 0 }
+    }
+
+    private fun updateLiveUi() {
+        if (!::goLiveBtn.isInitialized) return
+        goLiveBtn.visibility =
+            if (playerVisible && behindLiveMs() > 10000) View.VISIBLE else View.GONE
+    }
+
+    private fun jumpToLive() {
+        val p = player ?: return
+        userPaused = false
+        try { p.seekToDefaultPosition() } catch (e: Exception) { }
+        p.playWhenReady = true
+        spinner.visibility = View.VISIBLE
+        updateLiveUi()
+        pokeControls()
+    }
+
+    // ---------- track pickers (Quality / Audio / Subtitles) ----------
+
+    private data class TrackOption(val label: String, val group: Tracks.Group, val index: Int)
+
+    private fun trackOptions(type: Int): List<TrackOption> {
+        val p = player ?: return emptyList()
+        val out = mutableListOf<TrackOption>()
+        try {
+            for (g in p.currentTracks.groups) {
+                if (g.type != type) continue
+                for (i in 0 until g.length) {
+                    if (!g.isTrackSupported(i)) continue
+                    val f = g.getTrackFormat(i)
+                    val lbl = when (type) {
+                        C.TRACK_TYPE_VIDEO -> videoTrackLabel(f)
+                        C.TRACK_TYPE_AUDIO -> audioTrackLabel(f, out.size)
+                        else -> textTrackLabel(f, out.size)
+                    }
+                    out.add(TrackOption(lbl, g, i))
+                }
+            }
+        } catch (e: Exception) { }
+        return out
+    }
+
+    private fun videoTrackLabel(f: Format): String {
+        val res = when {
+            f.height >= 2000 -> "4K"
+            f.height > 0 -> "${f.height}p"
+            f.width > 0 -> "${f.width}×${f.height}"
+            else -> "Video"
+        }
+        val kbps = if (f.averageBitrate > 0)
+            "  •  ${Math.round(f.averageBitrate / 1000.0)} kbps" else ""
+        return res + kbps
+    }
+
+    private fun languageName(code: String?): String {
+        if (code.isNullOrBlank()) return ""
+        return try {
+            val name = Locale(code).getDisplayLanguage(Locale.ENGLISH)
+            if (name.isBlank() || name.equals(code, ignoreCase = true)) code
+            else "$name ($code)"
+        } catch (e: Exception) { code }
+    }
+
+    private fun audioTrackLabel(f: Format, n: Int): String {
+        val base = f.label ?: languageName(f.language)
+        return if (base.isNotBlank()) base else "Audio ${n + 1}"
+    }
+
+    private fun textTrackLabel(f: Format, n: Int): String {
+        val base = f.label ?: languageName(f.language)
+        return if (base.isNotBlank()) base else "Subtitle ${n + 1}"
+    }
+
+    private fun applyTrackOverride(type: Int, opt: TrackOption?) {
+        val p = player ?: return
+        try {
+            val b = p.trackSelectionParameters.buildUpon()
+            b.clearOverridesOfType(type)
+            if (type == C.TRACK_TYPE_TEXT) {
+                b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, opt == null)
+            }
+            if (opt != null) {
+                b.setOverrideForType(TrackSelectionOverride(opt.group.mediaTrackGroup, opt.index))
+            }
+            p.trackSelectionParameters = b.build()
+        } catch (e: Exception) { }
+    }
+
+    private fun refreshTrackButtons() {
+        if (!::qualityBtn.isInitialized) return
+        qualityBtn.visibility =
+            if (trackOptions(C.TRACK_TYPE_VIDEO).isNotEmpty()) View.VISIBLE else View.GONE
+        audioBtn.visibility =
+            if (trackOptions(C.TRACK_TYPE_AUDIO).size > 1) View.VISIBLE else View.GONE
+        ccBtn.visibility =
+            if (trackOptions(C.TRACK_TYPE_TEXT).isNotEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun showQualityMenu() {
+        val opts = trackOptions(C.TRACK_TYPE_VIDEO)
+        if (opts.isEmpty()) { toast("No quality options in this stream"); return }
+        val p = player ?: return
+        val hasOverride = p.trackSelectionParameters.overrides.values.any {
+            it.mediaTrackGroup.type == C.TRACK_TYPE_VIDEO
+        }
+        val labels = mutableListOf("Auto (recommended)")
+        opts.forEach { labels.add(it.label) }
+        var checked = 0
+        if (hasOverride) {
+            val sel = opts.indexOfFirst { it.group.isTrackSelected(it.index) }
+            if (sel >= 0) checked = sel + 1
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Quality")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which ->
+                if (which == 0) applyTrackOverride(C.TRACK_TYPE_VIDEO, null)
+                else applyTrackOverride(C.TRACK_TYPE_VIDEO, opts[which - 1])
+                d.dismiss()
+                pokeControls()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAudioMenu() {
+        val opts = trackOptions(C.TRACK_TYPE_AUDIO)
+        if (opts.size <= 1) { toast("Only one audio track in this stream"); return }
+        val labels = opts.map { it.label }
+        val checked = opts.indexOfFirst { it.group.isTrackSelected(it.index) }
+            .let { if (it < 0) 0 else it }
+        AlertDialog.Builder(this)
+            .setTitle("Audio")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which ->
+                applyTrackOverride(C.TRACK_TYPE_AUDIO, opts[which])
+                d.dismiss()
+                pokeControls()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showSubtitleMenu() {
+        val opts = trackOptions(C.TRACK_TYPE_TEXT)
+        if (opts.isEmpty()) { toast("No subtitles in this stream"); return }
+        val p = player ?: return
+        val textOff = p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val labels = mutableListOf("Off")
+        opts.forEach { labels.add(it.label) }
+        var checked = 0
+        if (!textOff) {
+            val sel = opts.indexOfFirst { it.group.isTrackSelected(it.index) }
+            if (sel >= 0) checked = sel + 1
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Subtitles")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which ->
+                if (which == 0) applyTrackOverride(C.TRACK_TYPE_TEXT, null)
+                else applyTrackOverride(C.TRACK_TYPE_TEXT, opts[which - 1])
+                d.dismiss()
+                pokeControls()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- aspect / rotate / overflow / lock ----------
+
+    private fun cycleAspect() {
+        aspectMode = (aspectMode + 1) % 3
+        playerView.resizeMode = when (aspectMode) {
+            1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        toast("Aspect: " + when (aspectMode) {
+            1 -> "Stretch"
+            2 -> "Crop (fill screen)"
+            else -> "Fit"
+        })
+    }
+
+    private fun rotatePlayer() {
+        val landscape = resources.configuration.orientation ==
+            Configuration.ORIENTATION_LANDSCAPE
+        if (landscape) exitFullscreen()
+        else requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+    }
+
+    private fun showOverflowMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0,
+            if (softwarePreferred()) "Decoder: Software — tap for Hardware"
+            else "Decoder: Hardware — tap for Software")
+        menu.menu.add(0, 2, 0, "Playback info")
+        menu.menu.add(0, 3, 0, if (controlsLocked) "Unlock controls" else "Lock controls")
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> flipDecoder()
+                2 -> showPlaybackInfo()
+                3 -> if (controlsLocked) unlockControls() else lockControls()
+            }
+            pokeControls()
+            true
+        }
+        menu.show()
+    }
+
+    private fun showPlaybackInfo() {
+        val ch = channels.getOrNull(currentIndex) ?: return
+        val p = player ?: return
+        val vs = p.videoSize
+        val res = if (vs.width > 0 && vs.height > 0) "${vs.width}×${vs.height}" else "…"
+        val br = try { p.videoFormat?.averageBitrate ?: -1 } catch (e: Exception) { -1 }
+        val brText = when {
+            br <= 0 -> "…"
+            br >= 1000000 -> String.format(Locale.US, "%.1f Mbps", br / 1000000.0)
+            else -> "${br / 1000} kbps"
+        }
+        val behind = behindLiveMs()
+        val liveText = if (behind > 10000)
+            "\nBehind live by ~${behind / 1000}s — tap Go LIVE" else "\nAt the live edge"
+        AlertDialog.Builder(this)
+            .setTitle("Playback info")
+            .setMessage(
+                "${ch.name}\n${ch.group} • Language: ${ch.lang}\n" +
+                    "Server ${currentUrlIdx + 1} of ${ch.urls.size}\n" +
+                    "Resolution: $res\nBitrate: $brText\n" +
+                    "Decoder: " + (if (softwarePreferred()) "Software (preferred)" else "Hardware") +
+                    liveText)
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    private fun lockControls() {
+        controlsLocked = true
+        hideControlsNow()
+        showUnlockChip()
+        toast("Controls locked")
+    }
+
+    private fun unlockControls() {
+        controlsLocked = false
+        if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
+        handler.removeCallbacks(unlockHideRunnable)
+        showControls()
+    }
+
+    private fun showUnlockChip() {
+        if (!::unlockBtn.isInitialized) return
+        unlockBtn.visibility = View.VISIBLE
+        handler.removeCallbacks(unlockHideRunnable)
+        handler.postDelayed(unlockHideRunnable, 2500)
+    }
+
+    private fun flipDecoder() {
+        prefs.edit().putString("decoder", if (softwarePreferred()) "hw" else "sw").apply()
+        buildSettings()
+        val idx = currentIndex
+        buildPlayer()
+        if (idx >= 0) playChannel(idx, currentUrlIdx)
+        toast("Decoder preference saved")
+    }
+
+    // ---------- Picture-in-Picture (v1.2) ----------
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ACTION_PIP_CONTROL) {
+                togglePause()
+                refreshPipParams()
+            }
+        }
+    }
+
+    private fun registerPipReceiver() {
+        try {
+            val filter = IntentFilter(ACTION_PIP_CONTROL)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(pipReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(pipReceiver, filter)
+            }
+        } catch (t: Throwable) { }
+    }
+
+    private fun pipAspectRatio(): Rational {
+        try {
+            val vs = player?.videoSize
+            if (vs != null && vs.width > 0 && vs.height > 0) {
+                val r = vs.width.toDouble() / vs.height.toDouble()
+                if (r in 0.42..2.39) return Rational(vs.width, vs.height)
+            }
+        } catch (t: Throwable) { }
+        return Rational(16, 9)
+    }
+
+    private fun buildPipParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < 26) return null
+        val playing = player?.playWhenReady == true && !userPaused
+        val iconRes = if (playing) android.R.drawable.ic_media_pause
+            else android.R.drawable.ic_media_play
+        val title = if (playing) "Pause" else "Play"
+        val pending = PendingIntent.getBroadcast(
+            this, 101,
+            Intent(ACTION_PIP_CONTROL).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val action = RemoteAction(Icon.createWithResource(this, iconRes), title, title, pending)
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(pipAspectRatio())
+            .setActions(listOf(action))
+            .build()
+    }
+
+    private fun refreshPipParams() {
+        if (!inPip || Build.VERSION.SDK_INT < 26) return
+        try { buildPipParams()?.let { setPictureInPictureParams(it) } } catch (t: Throwable) { }
+    }
+
+    private fun enterPip(): Boolean {
+        if (Build.VERSION.SDK_INT < 26 || currentIndex < 0) return false
+        return try {
+            val params = buildPipParams() ?: return false
+            enterPictureInPictureMode(params)
+        } catch (t: Throwable) { false }
+    }
+
+    private fun applyPipChrome(inPipMode: Boolean) {
+        if (inPipMode) {
+            hideControlsNow()
+            playerHeader.visibility = View.GONE
+            if (::playerInfo.isInitialized) playerInfo.visibility = View.GONE
+            if (::upNextTitleView.isInitialized) upNextTitleView.visibility = View.GONE
+            if (::upNextScroll.isInitialized) upNextScroll.visibility = View.GONE
+            if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
+            if (::gestureIndicator.isInitialized) gestureIndicator.visibility = View.GONE
+            msgView.visibility = View.GONE
+            spinner.visibility = View.GONE
+            val lp = playerBox.layoutParams as LinearLayout.LayoutParams
+            lp.height = 0
+            lp.weight = 1f
+            playerBox.layoutParams = lp
+        } else if (playerVisible) {
+            layoutPlayerForOrientation()
+        }
     }
 
     // ---------- shared channel row ----------
@@ -912,14 +1591,7 @@ class MainActivity : Activity() {
         settingsBox.addView(settingsRow(
             if (softwarePreferred()) "Video decoder: Software (preferred)" else "Video decoder: Hardware",
             "Software fixes green/glitchy pictures on some phones. Tap to switch; playback restarts."
-        ) {
-            prefs.edit().putString("decoder", if (softwarePreferred()) "hw" else "sw").apply()
-            buildSettings()
-            val idx = currentIndex
-            buildPlayer()
-            if (idx >= 0) playChannel(idx, currentUrlIdx)
-            toast("Decoder preference saved")
-        })
+        ) { flipDecoder() })
         settingsBox.addView(settingsRow(
             "Clear image cache",
             "Removes downloaded channel logos; they will download again as needed"
@@ -929,7 +1601,7 @@ class MainActivity : Activity() {
         })
         settingsBox.addView(sectionTitle("About"))
         settingsBox.addView(label(
-            "Pranto TV Anime v1.0\n" +
+            "Pranto TV Anime v1.2\n" +
                 "${channels.size} cartoon & anime channels • " +
                 "${channels.sumOf { it.urls.size }} streams\n" +
                 "Languages: English, Hindi, Bangla, Urdu + English-subtitled anime.\n" +
@@ -964,6 +1636,9 @@ class MainActivity : Activity() {
         homeRoot.visibility = View.GONE
         playerRoot.visibility = View.VISIBLE
         layoutPlayerForOrientation()
+        showControls()
+        handler.removeCallbacks(liveCheckRunnable)
+        handler.post(liveCheckRunnable)
         if (!keepPlaying || index != currentIndex) {
             playChannel(index, 0)
         } else {
@@ -982,6 +1657,9 @@ class MainActivity : Activity() {
             window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
         }
         playerVisible = false
+        handler.removeCallbacks(liveCheckRunnable)
+        hideControlsNow()
+        if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
         playerRoot.visibility = View.GONE
         homeRoot.visibility = View.VISIBLE
         updateNowPlayingBar()
@@ -1011,6 +1689,10 @@ class MainActivity : Activity() {
         playerMeta.text = "${ch.group}  •  Language: ${ch.lang}" +
             if (ch.urls.size > 1) "  •  ${ch.urls.size} servers" else ""
         playerFavBtn.text = if (favourites.contains(ch.name)) "★" else "☆"
+        if (::ovTitle.isInitialized) {
+            ovTitle.text = ch.name
+            ovMeta.text = "${ch.group}  •  ${ch.lang}"
+        }
     }
 
     private fun updateServerChips() {
@@ -1120,6 +1802,13 @@ class MainActivity : Activity() {
         }
         playPauseBtn.text = if (userPaused) "▶" else "⏸"
         nowPlayingBtn.text = if (userPaused) "▶" else "⏸"
+        updateLiveUi()
+        refreshPipParams()
+        if (playerVisible) {
+            // Paused: keep the controls up (and the Go LIVE pill reachable).
+            // Resumed: restart the auto-hide countdown.
+            if (userPaused) showControls() else pokeControls()
+        }
     }
 
     private fun onStreamFailed() {
@@ -1295,6 +1984,51 @@ class MainActivity : Activity() {
     }
 
     override fun onStart() { super.onStart(); if (!userPaused && currentIndex >= 0) player?.play() }
-    override fun onStop() { super.onStop(); player?.pause() }
-    override fun onDestroy() { super.onDestroy(); player?.release(); player = null }
+
+    override fun onResume() {
+        super.onResume()
+        backgroundPlay = false
+        if (wasInPip && !inPip) wasInPip = false // expanded back from PiP
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Leaving via Home with a channel playing: float it as a PiP video
+        // window (API 26+). If PiP can't start (old Android, or PiP disabled
+        // for the app in system settings), backgroundPlay keeps the audio
+        // going instead — playback never just stops. Back-button exits do
+        // not come through here, so they keep their old behaviour.
+        if (currentIndex >= 0 && !userPaused && player?.playWhenReady == true) {
+            backgroundPlay = true
+            if (playerVisible) enterPip()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean, newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        if (isInPictureInPictureMode) wasInPip = true
+        applyPipChrome(isInPictureInPictureMode)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        when {
+            // The PiP window was closed (X): stop like a normal leave.
+            wasInPip -> { wasInPip = false; player?.pause() }
+            // Still floating in PiP — never stop playback.
+            inPip -> { }
+            // Left via Home on purpose: background audio keeps playing.
+            backgroundPlay -> { }
+            else -> player?.pause()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try { unregisterReceiver(pipReceiver) } catch (t: Throwable) { }
+        player?.release(); player = null
+    }
 }
