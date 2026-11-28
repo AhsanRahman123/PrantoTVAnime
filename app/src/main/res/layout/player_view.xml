@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The one PlayerView, inflated (not constructed) so it can use a
+  TextureView surface. A TextureView survives being reparented between
+  the player page and the in-app mini window (v1.3): no surface teardown,
+  no black flash, and ExoPlayer re-attaches to the new surface without
+  re-preparing the stream — a SurfaceView would be destroyed on detach.
+-->
+<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    app:surface_type="texture_view"
+    app:use_controller="false" />

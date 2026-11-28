@@ -27,10 +27,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -189,6 +191,24 @@ class MainActivity : Activity() {
     private var inPip = false
     private var wasInPip = false
     private var backgroundPlay = false
+
+    // ---------- In-app mini player (v1.3) ----------
+    // videoStage holds the PlayerView + control overlay + unlock chip and
+    // is the ONLY piece that moves: playerBox on the player page, the mini
+    // window while browsing. The player and its stream never move.
+    private lateinit var videoStage: FrameLayout
+    private lateinit var miniWindow: LinearLayout
+    private lateinit var miniStageHolder: FrameLayout
+    private lateinit var miniName: TextView
+    private lateinit var miniPlayBtn: TextView
+    private var miniMode = false
+    private var pipFromMini = false
+    private var miniDownX = 0f
+    private var miniDownY = 0f
+    private var miniStartTx = 0f
+    private var miniStartTy = 0f
+    private var miniMoved = false
+    private var miniDownAt = 0L
     private lateinit var upNextBox: LinearLayout
     private lateinit var spinner: ProgressBar
     private lateinit var msgView: TextView
@@ -288,6 +308,9 @@ class MainActivity : Activity() {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     playPauseBtn.text = if (isPlaying) "⏸" else "▶"
                     nowPlayingBtn.text = if (isPlaying) "⏸" else "▶"
+                    if (::miniPlayBtn.isInitialized) {
+                        miniPlayBtn.text = if (isPlaying) "⏸" else "▶"
+                    }
                     updateLiveUi()
                     if (inPip) refreshPipParams()
                 }
@@ -592,24 +615,36 @@ class MainActivity : Activity() {
         playerRoot.addView(playerHeader)
 
         playerBox = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        playerView = PlayerView(this).apply {
-            useController = false
-            setBackgroundColor(Color.BLACK)
-            // MX-style surface input: tap toggles the control overlay,
-            // vertical swipes adjust volume (right half) / brightness (left).
-            setOnTouchListener { _, ev ->
-                if (!inPip) {
-                    if (ev.action == MotionEvent.ACTION_UP ||
-                        ev.action == MotionEvent.ACTION_CANCEL) endGesture()
-                    videoGestureDetector.onTouchEvent(ev)
-                }
-                true
+        // The video stage (PlayerView + control overlay + unlock chip) is
+        // the one piece that moves: playerBox on the player page, the mini
+        // window while browsing (v1.3). The PlayerView is inflated from
+        // res/layout/player_view.xml with a TextureView surface — a
+        // TextureView survives reparenting without the surface teardown /
+        // black flash a SurfaceView suffers, and ExoPlayer re-attaches to
+        // the moved surface without re-preparing the stream, so playback
+        // continues with no reload and no rebuffer when the stage moves.
+        videoStage = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        playerView = LayoutInflater.from(this)
+            .inflate(R.layout.player_view, videoStage, false) as PlayerView
+        playerView.useController = false
+        // MX-style surface input: tap toggles the control overlay,
+        // vertical swipes adjust volume (right half) / brightness (left).
+        // In mini mode the same surface feeds the mini window's drag/tap
+        // handling instead.
+        playerView.setOnTouchListener { _, ev ->
+            if (miniMode) {
+                handleMiniTouch(ev)
+            } else if (!inPip) {
+                if (ev.action == MotionEvent.ACTION_UP ||
+                    ev.action == MotionEvent.ACTION_CANCEL) endGesture()
+                videoGestureDetector.onTouchEvent(ev)
             }
+            true
         }
-        playerBox.addView(playerView, FrameLayout.LayoutParams(
+        videoStage.addView(playerView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         buildControlOverlay()
-        playerBox.addView(controlOverlay, FrameLayout.LayoutParams(
+        videoStage.addView(controlOverlay, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         unlockBtn = label("🔓  Tap to unlock", 14f, Color.WHITE, bold = true,
             gravity = Gravity.CENTER).apply {
@@ -619,13 +654,16 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { unlockControls() }
         }
-        playerBox.addView(unlockBtn, FrameLayout.LayoutParams(
+        videoStage.addView(unlockBtn, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.START
             leftMargin = dp(14); bottomMargin = dp(14)
         })
+        playerBox.addView(videoStage, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         playerRoot.addView(playerBox)
+        buildMiniPlayer()
 
         val info = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -662,6 +700,196 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(playerRoot)
         layoutPlayerForOrientation()
+    }
+
+    // ---------- In-app mini player (v1.3) ----------
+    //
+    // Leaving the player page with Back used to leave only an audio bar
+    // (♪ name + pause). Now the video itself comes along: the video stage
+    // moves into this small floating window over the browsing UI, YouTube
+    // style — same player, same stream, nothing reloaded. The window has
+    // the channel name, play/pause and a ✕ that stops playback entirely;
+    // tapping the window returns to the full player page; it can be
+    // dragged anywhere and snaps to a bottom corner on release, always
+    // clear of the bottom navigation. System PiP (Home) still takes over
+    // from either state.
+
+    private fun buildMiniPlayer() {
+        miniWindow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.BLACK, 12)
+            elevation = dp(10).toFloat()
+            visibility = View.GONE
+            setOnTouchListener { _, ev -> handleMiniTouch(ev); true }
+        }
+        miniStageHolder = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        miniWindow.addView(miniStageHolder, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#212121"))
+            setPadding(dp(10), 0, dp(2), 0)
+        }
+        miniName = label("", 13.5f, Color.WHITE, bold = true).apply {
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        bar.addView(miniName, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        miniPlayBtn = label("⏸", 19f, Color.WHITE, gravity = Gravity.CENTER).apply {
+            isClickable = true
+            setOnClickListener { togglePause() }
+        }
+        bar.addView(miniPlayBtn, LinearLayout.LayoutParams(dp(42), dp(40)))
+        val closeBtn = label("✕", 17f, Color.WHITE, gravity = Gravity.CENTER).apply {
+            isClickable = true
+            setOnClickListener { stopPlaybackCompletely() }
+        }
+        bar.addView(closeBtn, LinearLayout.LayoutParams(dp(42), dp(40)))
+        miniWindow.addView(bar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(40)))
+        root.addView(miniWindow)
+    }
+
+    private fun moveStageTo(parent: ViewGroup) {
+        // Reparenting the stage never touches the player or its media
+        // item — playback continues; only the render surface moves.
+        // Fail-safe: a failure here leaves the stage where it was.
+        try {
+            (videoStage.parent as? ViewGroup)?.removeView(videoStage)
+            parent.addView(videoStage, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        } catch (t: Throwable) { }
+    }
+
+    private fun showMiniPlayer() {
+        val ch = channels.getOrNull(currentIndex) ?: return
+        try {
+            miniMode = true
+            miniName.text = ch.name
+            miniPlayBtn.text = if (userPaused) "▶" else "⏸"
+            hideControlsNow()
+            if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
+            moveStageTo(miniStageHolder)
+            // A little over half the screen wide; 16:9 video + the bar.
+            val screenW = if (root.width > 0) root.width
+                else resources.displayMetrics.widthPixels
+            val winW = (screenW * 0.55f).toInt().coerceIn(dp(190), dp(340))
+            miniWindow.layoutParams = FrameLayout.LayoutParams(
+                winW, winW * 9 / 16 + dp(40)).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                rightMargin = dp(12)
+                bottomMargin = dp(72)
+            }
+            miniWindow.translationX = 0f
+            miniWindow.translationY = 0f
+            miniWindow.visibility = View.VISIBLE
+        } catch (t: Throwable) { }
+        // The mini window replaces the audio now-playing bar.
+        updateNowPlayingBar()
+    }
+
+    private fun exitMiniPlayer() {
+        try {
+            miniMode = false
+            if (::miniWindow.isInitialized) miniWindow.visibility = View.GONE
+            moveStageTo(playerBox)
+        } catch (t: Throwable) { }
+    }
+
+    private fun stopPlaybackCompletely() {
+        try {
+            player?.stop()
+            player?.clearMediaItems()
+        } catch (t: Throwable) { }
+        currentIndex = -1
+        userPaused = false
+        if (::spinner.isInitialized) spinner.visibility = View.GONE
+        hideMessage()
+        if (miniMode) {
+            miniMode = false
+            miniWindow.visibility = View.GONE
+            moveStageTo(playerBox) // park the stage in the hidden player page
+        }
+        updateNowPlayingBar()
+    }
+
+    private fun handleMiniTouch(ev: MotionEvent) {
+        // One handler for the whole window: the PlayerView forwards its
+        // touches here in mini mode, and the window's own listener covers
+        // the frame/bar. A tap reopens the player; a drag moves the
+        // window; on release it snaps to the nearest bottom corner.
+        try {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    miniWindow.animate().cancel()
+                    miniDownX = ev.rawX
+                    miniDownY = ev.rawY
+                    miniStartTx = miniWindow.translationX
+                    miniStartTy = miniWindow.translationY
+                    miniMoved = false
+                    miniDownAt = System.currentTimeMillis()
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - miniDownX
+                    val dy = ev.rawY - miniDownY
+                    if (!miniMoved &&
+                        Math.hypot(dx.toDouble(), dy.toDouble()) > dp(10)) miniMoved = true
+                    if (miniMoved) {
+                        val b = miniTranslationBounds()
+                        miniWindow.translationX = (miniStartTx + dx).coerceIn(b[0], b[1])
+                        miniWindow.translationY = (miniStartTy + dy).coerceIn(b[2], b[3])
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (miniMoved) snapMiniToCorner()
+                    else if (System.currentTimeMillis() - miniDownAt < 500 &&
+                        currentIndex >= 0) {
+                        openPlayer(currentIndex, keepPlaying = true)
+                    }
+                }
+            }
+        } catch (t: Throwable) { }
+    }
+
+    // Translation range that keeps the whole window inside the root with
+    // a small margin, and never over the bottom navigation bar. The
+    // window's laid-out base position is bottom-right (12dp / 72dp
+    // margins), which is what the translations are relative to.
+    private fun miniTranslationBounds(): FloatArray {
+        val w = miniWindow.width
+        val h = miniWindow.height
+        val rw = root.width
+        val rh = root.height
+        if (w == 0 || h == 0 || rw == 0 || rh == 0) return floatArrayOf(0f, 0f, 0f, 0f)
+        val baseLeft = rw - dp(12) - w
+        val baseTop = rh - dp(72) - h
+        return floatArrayOf(
+            (dp(8) - baseLeft).toFloat(),
+            (rw - dp(8) - w - baseLeft).toFloat(),
+            (dp(8) - baseTop).toFloat(),
+            (rh - dp(60) - h - baseTop).toFloat())
+    }
+
+    private fun snapMiniToCorner() {
+        try {
+            val w = miniWindow.width
+            val h = miniWindow.height
+            val rw = root.width
+            val rh = root.height
+            if (w == 0 || h == 0 || rw == 0 || rh == 0) return
+            val baseLeft = rw - dp(12) - w
+            val baseTop = rh - dp(72) - h
+            val centreX = baseLeft + miniWindow.translationX + w / 2f
+            val targetLeft = if (centreX < rw / 2f) dp(10) else rw - w - dp(10)
+            val targetTop = rh - h - dp(70)
+            miniWindow.animate()
+                .translationX((targetLeft - baseLeft).toFloat())
+                .translationY((targetTop - baseTop).toFloat())
+                .setDuration(180)
+                .start()
+        } catch (t: Throwable) { }
     }
 
     private fun layoutPlayerForOrientation() {
@@ -725,6 +953,15 @@ class MainActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (playerVisible) layoutPlayerForOrientation()
+        if (miniMode) {
+            // Rotation changes the root's bounds — re-dock the mini
+            // window at its default bottom-right spot rather than
+            // leaving it translated somewhere off-screen.
+            try {
+                miniWindow.translationX = 0f
+                miniWindow.translationY = 0f
+            } catch (t: Throwable) { }
+        }
     }
 
     // ---------- MX-style control overlay (v1.2) ----------
@@ -1368,6 +1605,18 @@ class MainActivity : Activity() {
     private fun enterPip(): Boolean {
         if (Build.VERSION.SDK_INT < 26 || currentIndex < 0) return false
         return try {
+            if (miniMode) {
+                // System PiP shows the activity's video surface — bring
+                // the stage back to the full player page first so PiP
+                // gets the real video, and remember to return to the
+                // mini window afterwards (onResume consumes pipFromMini).
+                pipFromMini = true
+                exitMiniPlayer()
+                playerVisible = true
+                homeRoot.visibility = View.GONE
+                playerRoot.visibility = View.VISIBLE
+                layoutPlayerForOrientation()
+            }
             val params = buildPipParams() ?: return false
             enterPictureInPictureMode(params)
         } catch (t: Throwable) { false }
@@ -1627,7 +1876,7 @@ class MainActivity : Activity() {
         })
         settingsBox.addView(sectionTitle("About"))
         settingsBox.addView(label(
-            "Pranto TV Anime v1.2.1\n" +
+            "Pranto TV Anime v1.3\n" +
                 "${channels.size} cartoon & anime channels • " +
                 "${channels.sumOf { it.urls.size }} streams\n" +
                 "Languages: English, Hindi, Bangla, Urdu + English-subtitled anime.\n" +
@@ -1658,6 +1907,7 @@ class MainActivity : Activity() {
 
     private fun openPlayer(index: Int, keepPlaying: Boolean) {
         if (index < 0 || index >= channels.size) return
+        if (miniMode) exitMiniPlayer() // stage returns to the player page
         playerVisible = true
         homeRoot.visibility = View.GONE
         playerRoot.visibility = View.VISIBLE
@@ -1688,7 +1938,11 @@ class MainActivity : Activity() {
         if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
         playerRoot.visibility = View.GONE
         homeRoot.visibility = View.VISIBLE
-        updateNowPlayingBar()
+        // Back from the player with a channel loaded: the video follows
+        // into the floating mini window (v1.3) instead of dropping to
+        // the audio-only bar. Paused counts too — the window shows the
+        // frozen frame with a ▶ button.
+        if (currentIndex >= 0) showMiniPlayer() else updateNowPlayingBar()
         refreshHome()
     }
 
@@ -1700,6 +1954,11 @@ class MainActivity : Activity() {
     }
 
     private fun updateNowPlayingBar() {
+        if (miniMode) {
+            // The mini window carries the name + pause button now.
+            nowPlayingBar.visibility = View.GONE
+            return
+        }
         val ch = channels.getOrNull(currentIndex)
         if (ch == null) {
             nowPlayingBar.visibility = View.GONE
@@ -1828,6 +2087,7 @@ class MainActivity : Activity() {
         }
         playPauseBtn.text = if (userPaused) "▶" else "⏸"
         nowPlayingBtn.text = if (userPaused) "▶" else "⏸"
+        if (::miniPlayBtn.isInitialized) miniPlayBtn.text = if (userPaused) "▶" else "⏸"
         updateLiveUi()
         refreshPipParams()
         if (playerVisible) {
@@ -2015,6 +2275,14 @@ class MainActivity : Activity() {
         super.onResume()
         backgroundPlay = false
         if (wasInPip && !inPip) wasInPip = false // expanded back from PiP
+        if (pipFromMini && !inPip) {
+            // Returning from a system PiP that was entered from the mini
+            // window (or from a PiP entry that failed after the stage was
+            // moved back): restore the mini window he left. closePlayer()
+            // shows it because a channel is still loaded.
+            pipFromMini = false
+            if (playerVisible) closePlayer()
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -2027,7 +2295,7 @@ class MainActivity : Activity() {
         try {
             if (currentIndex >= 0 && !userPaused && player?.playWhenReady == true) {
                 backgroundPlay = true
-                if (playerVisible) enterPip()
+                if (playerVisible || miniMode) enterPip()
             }
         } catch (t: Throwable) { }
     }
